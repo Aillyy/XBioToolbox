@@ -1,63 +1,98 @@
 # XBioToolbox
 
 ![Version](https://img.shields.io/badge/version-3.25-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Platform](https://img.shields.io/badge/platform-Web%20%7C%20Android-lightgrey)
 ![Languages](https://img.shields.io/badge/languages-zh--CN%20%7C%20zh--TW%20%7C%20en%20%7C%20ja-green)
 ![Offline](https://img.shields.io/badge/offline--first-yes-teal)
 
-A self-contained molecular biology toolkit: one HTML file that runs offline in any modern browser, plus a lightweight Android WebView app wrapping the same file. All computations happen locally — no account, backend, or data upload.
+A single-file molecular biology toolbox that runs entirely in your browser — no install, no account, no data upload. The whole app (HTML, CSS, JavaScript, embedded libraries and reference data) ships as one self-contained `index.html`, plus a lightweight Android WebView wrapper around the same file.
+
+- **Online** — <https://aillyy.github.io/XBioToolbox/>
+- **Android** — [Download the APK](https://github.com/Aillyy/XBioToolbox/releases/latest)
+- **Offline** — download `index.html` (13 MB) and open it in any modern browser
+
+> **中文速览**
+>
+> - **在线版**：打开 <https://aillyy.github.io/XBioToolbox/>，无需安装。
+> - **离线版**：下载 `index.html`（13 MB），用 Chrome / Edge / Firefox / Safari 打开。若浏览器在 `file://` 下限制剪贴板或本地存储，在该目录运行 `python -m http.server 8000`，再访问 `http://localhost:8000/index.html`。
+> - **Android**：在 [Releases](https://github.com/Aillyy/XBioToolbox/releases) 下载 APK 侧载安装，升级时可直接覆盖安装。
+> - 所有计算与文件解析都在本机完成；只有你主动按 ID 查询结构时才会访问公共数据库。
 
 ## Contents
 
 - [Features](#features)
 - [Quick start](#quick-start)
+- [Privacy and network access](#privacy-and-network-access)
 - [Android app](#android-app)
-- [Building the APK](#building-the-apk)
-- [Project layout](#project-layout)
-- [Data sources](#data-sources)
+- [Data sources and credits](#data-sources-and-credits)
+- [Known limitations](#known-limitations)
+- [Repository layout](#repository-layout)
+- [Development](#development)
+- [License](#license)
 - [Disclaimer](#disclaimer)
 
 ## Features
 
-| Module | Description |
+| Module | What it does |
 | --- | --- |
-| Reverse complement | Reverse-complement and complement DNA/RNA sequences with case and alphabet controls |
+| Reverse complement | Reverse-complement and complement DNA/RNA sequences, with case and alphabet controls |
 | Grouped format | Split nucleic acid or protein sequences into groups and lines with a custom separator |
-| Oligo Calculator | Single-sequence and batch FASTA analysis: Tm, MW, ε260, OD / nmol / µg, GC%, 5′/3′ modifications, IUPAC degenerate bases and inosine, per-record base composition, and CSV export |
-| Protein properties | Molecular weight, physicochemical properties, and ε280 with selectable pKa sets |
-| Mass / mole conversion | Convert between mass concentration, molar concentration, and copy number for dsDNA, ssDNA, ssRNA, and protein |
+| Oligo calculator | Single-sequence and batch FASTA analysis: Tm, MW, ε260, OD / nmol / µg, GC%, 5′/3′ modifications, IUPAC degenerate bases and inosine, per-record base composition, CSV export |
+| Protein properties | Molecular weight, physicochemical properties and ε280, with selectable pKa sets |
+| Mass / mole conversion | Convert between mass concentration, molar concentration and copy number for dsDNA, ssDNA, ssRNA and protein |
 | Pairwise alignment | Global Needleman–Wunsch alignment with affine gap penalties and substitution matrices |
-| Translation / reverse translation | DNA → protein and protein → DNA, with reading frames and species-specific genetic codes |
-| Plate colony counting | Image-based colony detection with region selection, preprocessing, thresholding, watershed splitting, and particle filtering |
-| RNA folding | Minimum free energy secondary-structure prediction and visualization for RNA or DNA |
-| PDB Viewer | Load a PDB ID from RCSB or a local `.pdb` / `.cif` file and inspect structures with Mol* |
-| Solution Recipes | Searchable offline buffer catalog with live mass / pH recalculation and preparation steps |
-| PlasmidPop | Embedded PlasmidPop 1.28.0 plasmid editor: GenBank / FASTA / SnapGene `.dna` / AB1 / FASTQ, restriction digest, ORFs, primers, mutagenesis |
-| Protocol favorites | Embedded offline protocol and file library with IndexedDB storage and backup export |
+| Translation | DNA → protein and reverse translation, with reading frames and species-specific genetic codes |
+| Colony counting | Image-based colony detection with region selection, preprocessing, thresholding, watershed splitting and particle filtering |
+| RNA folding | Minimum-free-energy secondary structure prediction and drawing for RNA or DNA |
+| PDB viewer | Load a structure by RCSB PDB ID or from a local `.pdb` / `.cif` file and inspect it with Mol\* |
+| Solution recipes | Searchable offline buffer catalog with live mass / pH recalculation and preparation steps |
+| PlasmidPop | Embedded plasmid editor: GenBank / FASTA / SnapGene `.dna` / AB1 / FASTQ, restriction digest, ORFs, primers, mutagenesis |
+| Protocol library | Offline protocol and file library with IndexedDB storage and backup export |
 
-Each module includes collapsible **Formulas and sources** and **Usage tips** notes where applicable. The Oligo Calculator also provides IUPAC code tables and reference lists.
+Most modules include collapsible **Formulas and sources** and **Usage tips** cards; the oligo calculator also provides IUPAC code tables and reference lists.
 
 ## Quick start
 
-1. Open [`Xbio.html`](Xbio.html) in a modern browser (Chrome, Edge, Firefox, or Safari).
-2. Pick a language in the top-right menu: 简体中文 / 繁體中文 / English / 日本語.
-3. Choose a module from the top tab bar and paste a sequence, upload an image or structure file, or browse the recipe catalog.
+### Online
 
-The HTML file is fully self-contained — libraries, embedded modules, and data are inlined. No internet connection is required except when fetching a structure from RCSB in the PDB Viewer.
+Open <https://aillyy.github.io/XBioToolbox/> and pick a module from the tab bar. Use the menu in the top-right corner to switch between 简体中文 / 繁體中文 / English / 日本語.
 
-If your browser restricts `localStorage` or IndexedDB on `file://` URLs, serve the folder over HTTP:
+### Offline (single file)
+
+1. Get the file (13 MB): open [`index.html`](https://github.com/Aillyy/XBioToolbox/blob/main/index.html) and use **Download raw file**, or fetch it from a terminal:
+
+   ```bash
+   curl -L -o XBio.html https://raw.githubusercontent.com/Aillyy/XBioToolbox/main/index.html
+   ```
+
+   The file name does not matter — `XBio.html` is simply friendlier than `index.html` when you keep it on a desktop.
+2. Open it in Chrome, Edge, Firefox or Safari. Everything except online structure lookups works without a network connection.
+
+If your browser restricts `localStorage`, IndexedDB or the clipboard on `file://` URLs, serve the folder over HTTP instead:
 
 ```bash
 python -m http.server 8000
+# then open http://localhost:8000/index.html
 ```
 
-Then open `http://localhost:8000/Xbio.html`.
+The first load parses ~13 MB of HTML, so expect a few seconds before the interface appears.
 
-> **Note:** On screens ≤ 600 px wide, the embedded PlasmidPop editor is read-only by upstream design. Widen the window or use a tablet in landscape to edit.
+### Android
+
+Download `XBioToolbox-v3.25.apk` from [Releases](https://github.com/Aillyy/XBioToolbox/releases), allow installation from this source when prompted, and install. Verify the download first (see [Android app](#android-app)).
+
+## Privacy and network access
+
+- **No account, no backend, no analytics, no cookies.** The page loads with zero external requests — every script, style, font and data table is inlined.
+- **Your data stays on your device.** Pasted sequences, uploaded images and structure files are processed in the browser and are never uploaded.
+- **The only outbound requests** happen when you explicitly look something up in a public database: RCSB PDB (structures by ID), NCBI E-utilities, UniProt and AlphaFold DB. Offline, these lookups simply fail; every other module keeps working.
+- A Content-Security-Policy in the page limits outbound connections to that short allowlist, so even a future rendering bug could not quietly ship your data elsewhere.
+- The protocol library is stored in this browser's IndexedDB, and your language choice in `localStorage`. Export a backup before clearing site data — nothing syncs between devices, or between the web and Android builds.
 
 ## Android app
 
-[`XBioToolbox-v3.25.apk`](XBioToolbox-v3.25.apk) wraps the same HTML file in a minimal WebView shell.
+The APK wraps the same `index.html` in a minimal WebView shell.
 
 | Item | Value |
 | --- | --- |
@@ -65,73 +100,67 @@ Then open `http://localhost:8000/Xbio.html`.
 | Package name | `XBioToolbox.app` |
 | Version | 3.25 (`versionCode` 325) |
 | Min / target SDK | 21 (Android 5.0) / 34 (Android 14) |
-| Signature | RSA 2048, SHA-256withRSA; cert SHA-256 `2fd82cf1…52cbfc` |
+| Permissions | `INTERNET` (public database lookups); `WRITE_EXTERNAL_STORAGE` on Android 9 and below only (exports) |
+| Signing certificate SHA-256 | `2F:D8:2C:F1:84:41:6C:09:BF:7A:FA:51:97:6E:4A:DB:AC:02:69:F1:93:2B:2E:45:EC:42:90:4F:9C:52:CB:FC` |
+| APK SHA-256 | `aec811f1e7bf13bff2f6c7a86c5c9c600aa8855d3a1faafd3f7ca3250a44a9cb` |
 
-**Permissions**
-
-- `INTERNET` — fetching PDB IDs from RCSB; all other features work offline.
-- `WRITE_EXTERNAL_STORAGE` (Android 9 and below only) — exporting files. On Android 10+, exports go through MediaStore to `Download/XBio` without a storage permission.
-
-<details>
-<summary>Native JavaScript bridge (<code>window.AndroidXBio</code>)</summary>
-
-- `saveFile(name, base64, cbId)` — writes an exported CSV, PNG, or other file to `Download/XBio`.
-- `fetchText(url, cbId)` — performs remote reads natively so `file://` origin and CORS do not block PDB ID loading.
-
-</details>
-
-**Install & upgrade**
-
-Copy the APK to your phone and open it, allowing installation from this source if prompted. Future updates will install in place as long as the package name `XBioToolbox.app` and the signing certificate stay the same. This package name differs from earlier `com.workbuddy.molbio` builds, so it installs as a separate app and can coexist with the older one.
-
-## Building the APK
-
-Requires Python 3 plus a JDK 17, Android SDK platform 34, and Android build-tools 34 (no Android Studio needed). The release keystore is kept in `apk_build/keystore/molbio.jks`.
-
-Place the toolchain under `apk_build/tools/` or pass its directory with `--tools`:
+Verify the file before installing:
 
 ```bash
-python apk_build/build_apk.py \
-  --tools /path/to/android-tools \
-  --html Xbio.html \
-  --out XBioToolbox-v3.25.apk
+# Linux
+sha256sum XBioToolbox-v3.25.apk
+# macOS
+shasum -a 256 XBioToolbox-v3.25.apk
+# Windows
+certutil -hashfile XBioToolbox-v3.25.apk SHA256
 ```
 
-Expected toolchain layout: `bin/java.exe`, `bin/javac.exe`, `bin/keytool.exe`, `android.jar`, `aapt2.exe`, `zipalign.exe`, `lib/d8.jar`, and `lib/apksigner.jar` somewhere under `--tools`.
+On Android 10 and later, exports go to `Download/XBio` through MediaStore without a storage permission. Updates install in place as long as the package name and signing key stay the same.
 
-The script compiles resources with `aapt2`, compiles Java and converts to DEX with `d8`, aligns with `zipalign`, signs with `apksigner`, and verifies the signature, alignment, embedded HTML, and launcher icons.
+## Data sources and credits
 
-> **Keep `apk_build/keystore/molbio.jks` safe.** Losing the private key means future builds cannot upgrade existing installations of this package; you would need to change the package name and publish a separate app. If publishing this repository publicly, consider moving the keystore out of the repo (or into a secret store) while keeping the same key for upgrades.
+- **PlasmidPop 1.28.0** — BooneAndrews Lab, MIT licence; embedded offline, with only packaging and the interface shell adapted.
+- **Mol\*** — 3D macromolecular viewer used by the PDB viewer.
+- **Genetic codes** — NCBI translation tables, selectable per species.
+- **Oligo thermodynamics** — nearest-neighbour parameters from SantaLucia (1998) and SantaLucia & Hicks (2004); full formulas are listed in the oligo calculator's **Formulas and sources** card.
+- **Restriction enzymes** — ~130 common commercial enzymes with recognition sites and cut offsets in REBASE-compatible notation; a full REBASE table can be imported from the Enzymes panel.
+- **Fluorescent proteins** — FPbase (Lambert, T. J. 2019, *Nature Methods* 16, 277–278); protein sequences come from the NCBI records cited with each entry.
+- **File formats** — GenBank / FASTA / SnapGene `.dna` / AB1 / FASTQ readers and writers are implemented in this project, without third-party bioinformatics libraries.
+- **Recipes** — an offline copy of the bundled buffer and reagent catalog, recalculated locally.
 
-## Project layout
+## Known limitations
+
+- **Size.** The app is one 13 MB HTML file (~3.8 MB compressed over the network). That is the price of a single file that works offline; first load is noticeably slower on phones than on desktop.
+- **PDB lookups need a network.** Structures loaded from a local `.pdb` / `.cif` file work offline.
+- **Narrow screens.** Below 600 px the embedded PlasmidPop editor switches to its compact phone layout, which is workable but cramped; the rest of the toolbox adapts to phone widths.
+- **Estimates, not measurements.** Tm, extinction coefficients, folding energies, digest fragments and pKa-dependent values are computed under the assumptions stated in each module. Verify critical values experimentally.
+- **No sync.** Nothing leaves the device, so there is no account, no cloud backup and no cross-device sync; use the backup export to move a library.
+
+## Repository layout
 
 ```text
 .
-├── Xbio.html                  # Self-contained web app (HTML + CSS + JS + embedded modules)
-├── XBioToolbox-v3.25.apk      # Signed Android package
-├── README.md
-└── apk_build/
-    ├── build_apk.py           # APK build & verification script
-    ├── keystore/molbio.jks    # Release signing key
-    ├── project/               # AndroidManifest.xml, WebView activity, resources, launcher icons
-    ├── build/                 # Generated intermediates (gitignored)
-    └── out/                   # Locally signed APK (gitignored)
+├── index.html    # the entire app: HTML + CSS + JS + embedded libraries and data (~13 MB)
+├── LICENSE
+└── README.md
 ```
 
-Add `apk_build/build/` and `apk_build/out/` to `.gitignore`.
+`index.html` is the source of truth: there is no build step, and the embedded libraries are minified in place.
 
-## Data sources
+## Development
 
-- **PlasmidPop 1.28.0** — BooneAndrews Lab, MIT licence; embedded offline with only packaging and interface shell adapted.
-- **Mol\*** — embedded 3D macromolecular viewer for the PDB Viewer.
-- **Restriction enzymes** — ~130 common commercial enzymes with recognition sites and cut offsets from supplier catalogues in REBASE-compatible notation; a full REBASE table can be imported from the Enzymes panel.
-- **Genetic codes** — NCBI translation tables, selectable per species.
-- **File formats** — GenBank / FASTA / SnapGene `.dna` / AB1 / FASTQ readers and writers implemented in-project without third-party bioinformatics libraries.
-- **Oligo thermodynamics** — nearest-neighbour stacks (SantaLucia 1998; SantaLucia & Hicks 2004); full formulas and references are listed in the Oligo Calculator's **Formulas and sources** card.
-- **Recipes** — offline copy of the bundled buffer and reagent catalog, recalculated locally.
+- Edit `index.html` and reload the browser. No toolchain, bundler or package manager is required.
+- The app is designed to run from `file://` as well as over HTTP; test both if you change anything that touches storage, clipboard or workers.
+- The Android wrapper's build scripts are not part of this repository; the released APK is signed with a key that is kept offline.
 
-Sequence data, images, and uploaded files are processed locally and never uploaded. Autosaves stay in the local browser database; export a backup before clearing browser data.
+## License
+
+Released under the [MIT License](LICENSE).
+
+Bundled third-party components keep their own licences — PlasmidPop and Mol\* are MIT, and the remaining libraries ship under MIT, Apache-2.0 or MPL-2.0 as noted in their headers. If you redistribute this file, keep those notices intact.
 
 ## Disclaimer
 
-Calculated values (Tm, extinction coefficients, folding energies, digest fragments, pKa-dependent properties, etc.) are estimates under stated assumptions. Actual hybridization and reaction behaviour depends on salt concentration, Mg²⁺, primer concentration, secondary structure, and experimental conditions. Verify critical values experimentally.
+This project is not affiliated with any reagent vendor or database provider. Calculated values are estimates under stated assumptions; actual hybridisation and reaction behaviour depends on salt concentration, Mg²⁺, primer concentration, secondary structure and experimental conditions. Verify critical values experimentally before relying on them.
+
+Bug reports and feature requests are welcome in [Issues](https://github.com/Aillyy/XBioToolbox/issues). Please include your browser and OS, and the steps that reproduce the problem.
