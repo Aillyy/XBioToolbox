@@ -31679,8 +31679,11 @@ dialog.preview{max-width:980px}
 .pdf-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:center;padding:8px;background:var(--surface-2);border:1px solid var(--line);border-radius:10px}
 .pdf-bar button{min-width:28px;padding:5px 7px;font-size:12px;line-height:1.2}
 .pdf-bar .pdf-info{font-size:11px;color:var(--muted);min-width:62px;text-align:center;white-space:nowrap}
-.pdf-scroll{max-height:62vh;min-height:220px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;flex-direction:column;align-items:center;gap:12px}
+.pdf-scroll{max-height:62vh;min-height:220px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px 0;display:flex;flex-direction:column;align-items:flex-start;gap:12px;overscroll-behavior:none}
 .pdf-scroll{touch-action:pan-y}
+html,body{overscroll-behavior-x:none}
+.pdf-page{position:relative;flex:0 0 auto;margin-left:auto;margin-right:auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.16);overflow:hidden}
+.pdf-page canvas{display:block;width:100%;height:100%;max-width:none}
 /* PDF renderer fullscreen (driven by host CSS-only fullscreen; no orientation change) */
 #previewDialog.pdf-full{position:fixed!important;inset:0!important;top:0!important;left:0!important;width:100vw!important;height:100dvh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;display:flex!important;flex-direction:column;overflow:hidden}
 #previewDialog.pdf-full::backdrop{background:var(--surface)!important;backdrop-filter:none}
@@ -31689,11 +31692,12 @@ dialog.preview{max-width:980px}
 #previewDialog.pdf-full #previewBody{flex:1;min-height:0;display:flex;flex-direction:column}
 #previewDialog.pdf-full .pdf-viewer{flex:1;min-height:0}
 #previewDialog.pdf-full .pdf-bar{border-radius:0;border-left:0;border-right:0;border-top:0;flex-wrap:nowrap;padding:6px 6px}
-#previewDialog.pdf-full .pdf-scroll{max-height:none!important;height:100%;min-height:0;border:0;border-radius:0;padding:8px}
+#previewDialog.pdf-full .pdf-scroll{max-height:none!important;height:100%;min-height:0;border:0;border-radius:0;padding:8px 0}
 .pdf-exit-full{display:none!important}
 #previewDialog.pdf-full .pdf-exit-full{display:inline-flex!important}
 
-.pdf-scroll canvas{display:block;max-width:100%;height:auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.16)}
+.pdf-scroll>.loading-box{margin:auto}
+.pdf-bar .pdf-zoom{font-size:11px;color:var(--muted);min-width:42px;text-align:center;white-space:nowrap}
 .pdf-status{font-size:11px;color:var(--muted);text-align:center;line-height:1.5}
 .pdf-dir{font-size:11px;color:var(--muted);word-break:break-all}
 
@@ -33767,6 +33771,7 @@ async function openPdfPreview(blob, meta, alive) {
   const pageFmt = '第 {p} / {n} 页';
 
   const info = h('span', { class: 'pdf-info' }, '…');
+  const zoomInfo = h('span', { class: 'pdf-zoom' }, '100%');
   const stage = h('div', { class: 'pdf-scroll' }, loadingBox(loadingText));
   const status = h('div', { class: 'pdf-status' }, '');
   const dirLine = h('div', { class: 'pdf-dir' }, PDF_DOWNLOAD_DIR);
@@ -33777,7 +33782,8 @@ async function openPdfPreview(blob, meta, alive) {
     btn('›', nextTitle, () => go(1)),
     btn('−', outTitle, () => setZoom(zoom / 1.2)),
     btn('+', inTitle, () => setZoom(zoom * 1.2)),
-    btn('↻', rotTitle, () => { rotation = (rotation + 90) % 360; render(); }),
+    zoomInfo,
+    btn('↻', rotTitle, rotate),
     btn('1:1', fitTitle, () => setZoom(1)),
     btn('✕', exitFullTitle, () => { if (window.parent && window.parent !== window) window.parent.postMessage({ type: 'xbio-full-exit' }, '*'); }, 'btn pdf-exit-full')
   );
@@ -33787,148 +33793,233 @@ async function openPdfPreview(blob, meta, alive) {
 
   let pdf = null;
   let pageNo = 1;
-  let zoom = 1;
+  let zoom = 1;          // 1 = fit width, 5 = 500% of fit width
   let rotation = 0;
-  let renderTask = null;
-  let renderSeq = 0;
-  let zoomFrame = 0;
-  let lastRenderedKey = '';
+  let fitScale = 1;
+  let pageSizes = [];    // { width, height } at scale 1, with rotation applied
+  let slots = [];
+  let pageTops = [];
+  let pinching = false;
+  let scrollFrame = 0;
+  let initialDone = false;
+  const MIN_ZOOM = 0.3, MAX_ZOOM = 5;
+  const PAGE_GAP = 12, STAGE_PAD = 8;
 
   function updateInfo() {
     info.textContent = pdf ? pageFmt.replace('{p}', String(pageNo)).replace('{n}', String(pdf.numPages)) : '…';
+    zoomInfo.textContent = Math.round(zoom * 100) + '%';
     bar.children[0].disabled = !pdf || pageNo <= 1;
     bar.children[2].disabled = !pdf || pageNo >= pdf.numPages;
-    bar.children[3].disabled = !pdf || zoom <= 0.3;
-    bar.children[4].disabled = !pdf || zoom >= 4;
+    bar.children[3].disabled = !pdf || zoom <= MIN_ZOOM + 1e-4;
+    bar.children[4].disabled = !pdf || zoom >= MAX_ZOOM - 1e-4;
   }
-  function scheduleRender() {
-    if (zoomFrame) return;
-    zoomFrame = requestAnimationFrame(() => { zoomFrame = 0; render(); });
+  function layoutPages() {
+    const first = pageSizes[0];
+    if (!first) return;
+    const avail = Math.max(240, (stage.clientWidth || 480) - 2 * STAGE_PAD);
+    fitScale = Math.min(2.2, Math.max(0.35, avail / first.width));
+    const cssScale = fitScale * zoom;
+    let top = STAGE_PAD;
+    pageTops = [];
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const w = Math.max(1, Math.round(pageSizes[i].width * cssScale));
+      const hh = Math.max(1, Math.round(pageSizes[i].height * cssScale));
+      slot.style.width = w + 'px';
+      slot.style.height = hh + 'px';
+      pageTops.push(top);
+      top += hh + PAGE_GAP;
+    }
   }
-  async function render() {
-    if (!pdf || !alive()) return;
-    const seq = ++renderSeq;
-    const key = pageNo + ':' + rotation;
-    const preserve = lastRenderedKey === key;
-    if (renderTask) { try { renderTask.cancel(); } catch (_) {} }
-    updateInfo();
-    status.textContent = loadingText;
-    try {
-      const page = await pdf.getPage(pageNo);
-      if (!alive() || seq !== renderSeq) return;
-      const base = page.getViewport({ scale: 1, rotation });
-      const avail = Math.max(240, (stage.clientWidth || 480) - 28);
-      const fitScale = Math.min(2.2, Math.max(0.35, avail / base.width));
-      const scale = Math.min(6, Math.max(0.25, fitScale * zoom));
-      const viewport = page.getViewport({ scale, rotation });
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  function cancelSlot(i) {
+    const slot = slots[i];
+    if (!slot) return;
+    slot._gen = (slot._gen || 0) + 1;
+    if (slot._task) { try { slot._task.cancel(); } catch (_) {} slot._task = null; }
+  }
+  function renderSlot(i) {
+    const slot = slots[i];
+    if (!slot || !pdf || !alive()) return;
+    const cssScale = fitScale * zoom;
+    if (slot._rendered && Math.abs(slot._renderedScale - cssScale) < 1e-4) return;
+    cancelSlot(i);
+    const gen = slot._gen;
+    const w = Math.max(1, Math.round(pageSizes[i].width * cssScale));
+    const hh = Math.max(1, Math.round(pageSizes[i].height * cssScale));
+    slot.style.width = w + 'px';
+    slot.style.height = hh + 'px';
+    pdf.getPage(i + 1).then((page) => {
+      if (gen !== slot._gen || !alive()) return;
+      const viewport = page.getViewport({ scale: cssScale, rotation });
+      // Cap backing-store size so 500% zoom stays within mobile canvas limits.
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const longest = Math.max(viewport.width, viewport.height);
+      if (longest * dpr > 3072) dpr = Math.max(0.5, 3072 / longest);
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.ceil(viewport.width * dpr));
       canvas.height = Math.max(1, Math.ceil(viewport.height * dpr));
-      canvas.style.width = Math.round(viewport.width) + 'px';
-      canvas.style.height = Math.round(viewport.height) + 'px';
-      const ctx = canvas.getContext('2d');
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
       const task = page.render({
-        canvasContext: ctx,
+        canvasContext: canvas.getContext('2d'),
         viewport,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null
       });
-      renderTask = task;
-      await task.promise;
-      if (!alive() || seq !== renderSeq) return;
-      const old = stage.firstElementChild;
-      let rx = 0.5, ry = 0.5;
-      if (preserve && old && old.offsetWidth && old.offsetHeight) {
-        rx = (stage.scrollLeft + stage.clientWidth / 2) / old.offsetWidth;
-        ry = (stage.scrollTop + stage.clientHeight / 2) / old.offsetHeight;
-      }
-      stage.replaceChildren(canvas);
-      lastRenderedKey = key;
-      if (preserve && old && old.offsetWidth && old.offsetHeight) {
-        stage.scrollLeft = Math.max(0, Math.round(rx * canvas.offsetWidth - stage.clientWidth / 2));
-        stage.scrollTop = Math.max(0, Math.round(ry * canvas.offsetHeight - stage.clientHeight / 2));
-      }
-      status.textContent = '';
-    } catch (err) {
+      slot._task = task;
+      return task.promise.then(() => {
+        if (gen !== slot._gen || !alive()) return;
+        slot.replaceChildren(canvas);
+        slot._rendered = true;
+        slot._renderedScale = cssScale;
+        slot._task = null;
+        if (!initialDone) { initialDone = true; status.textContent = ''; }
+      });
+    }).catch((err) => {
+      slot._task = null;
       if (err && err.name === 'RenderingCancelledException') return;
-      if (!alive() || seq !== renderSeq) return;
+      if (gen !== slot._gen || !alive()) return;
       status.textContent = failTitle + '：' + (err && err.message ? err.message : String(err));
-    } finally {
-      updateInfo();
+    });
+  }
+  function renderRange(force) {
+    if (!pdf || !alive() || pinching) return;
+    const st = stage.scrollTop, vh = stage.clientHeight;
+    const pad = Math.max(400, vh * 0.8);
+    const cssScale = fitScale * zoom;
+    let pending = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const top = pageTops[i], hh = slots[i].offsetHeight;
+      const near = top + hh >= st - pad && top <= st + vh + pad;
+      if (near) {
+        if (force) slots[i]._rendered = false;
+        if (!slots[i]._rendered || Math.abs(slots[i]._renderedScale - cssScale) > 1e-4) {
+          pending++;
+          renderSlot(i);
+        }
+      } else if (slots[i]._task) {
+        cancelSlot(i);
+      }
     }
+    if (!initialDone && pending) status.textContent = loadingText;
   }
+  function scheduleRender(force) {
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; renderRange(force); });
+  }
+  function updateCurrentPage() {
+    if (!pdf || !slots.length) return;
+    const mid = stage.scrollTop + stage.clientHeight * 0.35;
+    let current = 1;
+    for (let i = 0; i < pageTops.length; i++) {
+      if (pageTops[i] <= mid) current = i + 1; else break;
+    }
+    if (current !== pageNo) { pageNo = current; updateInfo(); }
+  }
+  function applyZoom(next, anchorX, anchorY) {
+    const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
+    if (Math.abs(clamped - zoom) < 1e-5) return;
+    const stageRect = stage.getBoundingClientRect();
+    const ax = anchorX !== undefined ? anchorX - stageRect.left : stage.clientWidth / 2;
+    const ay = anchorY !== undefined ? anchorY - stageRect.top : stage.clientHeight / 2;
+    const k = clamped / zoom;
+    const docX = stage.scrollLeft + ax;
+    const docY = stage.scrollTop + ay;
+    zoom = clamped;
+    layoutPages();
+    stage.scrollLeft = Math.max(0, Math.round(docX * k - ax));
+    stage.scrollTop = Math.max(0, Math.round(docY * k - ay));
+    updateInfo();
+    stage.style.touchAction = zoom > 1.05 ? 'pan-x pan-y' : 'pan-y';
+    if (!pinching) scheduleRender(false);
+  }
+  function setZoom(next) { applyZoom(next); }
   function go(delta) {
-    if (!pdf) return;
+    if (!pdf || !slots.length) return;
     const next = Math.min(pdf.numPages, Math.max(1, pageNo + delta));
-    if (next !== pageNo) { pageNo = next; stage.scrollTop = 0; render(); }
+    stage.scrollTo({ top: Math.max(0, pageTops[next - 1] - STAGE_PAD), behavior: 'smooth' });
+    pageNo = next;
+    updateInfo();
   }
-  function setZoom(next) {
-    zoom = Math.min(4, Math.max(0.3, next));
-    render();
+  function rotate() {
+    if (!pdf || !slots.length) return;
+    const anchorY = stage.scrollTop + stage.clientHeight * 0.35;
+    let cur = 0;
+    for (let i = 0; i < pageTops.length; i++) if (pageTops[i] <= anchorY) cur = i; else break;
+    const ratio = slots[cur] && slots[cur].offsetHeight
+      ? (anchorY - pageTops[cur]) / slots[cur].offsetHeight : 0;
+    rotation = (rotation + 90) % 360;
+    Promise.all(pageSizes.map((_, i) => pdf.getPage(i + 1).then(p => p.getViewport({ scale: 1, rotation }))))
+      .then((vps) => {
+        if (!alive()) return;
+        pageSizes = vps.map(v => ({ width: v.width, height: v.height }));
+        layoutPages();
+        for (let i = 0; i < slots.length; i++) slots[i]._rendered = false;
+        stage.scrollTop = Math.max(0, pageTops[cur] + ratio * slots[cur].offsetHeight - stage.clientHeight * 0.35);
+        renderRange(true);
+      }).catch(() => {});
   }
-  updateInfo();
+  stage.addEventListener('scroll', () => {
+    updateCurrentPage();
+    if (!scrollFrame) scheduleRender(false);
+  }, { passive: true });
 
-  // Live pinch-to-zoom, horizontal swipe and vertical swipe page turning.
-  // touch-action: pan-y keeps browser pinch zoom off and allows native vertical scroll.
+  // Continuous pinch zoom (30% - 500%) anchored at the finger midpoint.
+  // Vertical scrolling is native and continuous across all pages;
+  // horizontal swipes never turn pages (left/right drag only pans zoomed content).
   const touchDist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-  let touchStart = null;
   let pinch = null;
   stage.addEventListener('touchstart', (e) => {
     if (e.touches.length === 2) {
-      touchStart = null;
-      pinch = { dist: Math.max(1, touchDist(e.touches[0], e.touches[1])), zoom };
+      pinching = true;
+      pinch = { dist: Math.max(1, touchDist(e.touches[0], e.touches[1])), zoom,
+                midX: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+                midY: (e.touches[0].clientY + e.touches[1].clientY) / 2 };
+      e.preventDefault();
       return;
     }
-    if (e.touches.length === 1) {
-      pinch = null;
-      const t = e.touches[0];
-      touchStart = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastY: t.clientY, t: Date.now() };
-      return;
-    }
-    touchStart = null;
-    pinch = null;
+    if (e.touches.length === 1) pinch = null;
   }, { passive: false });
   stage.addEventListener('touchmove', (e) => {
     if (e.touches.length === 2 && pinch) {
       e.preventDefault();
-      const next = Math.min(4, Math.max(0.3, pinch.zoom * touchDist(e.touches[0], e.touches[1]) / pinch.dist));
-      if (Math.abs(next - zoom) > 0.01) { zoom = next; scheduleRender(); }
-      return;
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      applyZoom(pinch.zoom * touchDist(e.touches[0], e.touches[1]) / pinch.dist, midX, midY);
+      const dmx = midX - pinch.midX, dmy = midY - pinch.midY;
+      if (dmx || dmy) {
+        stage.scrollLeft -= dmx;
+        stage.scrollTop -= dmy;
+        pinch.midX = midX; pinch.midY = midY;
+      }
     }
-    if (e.touches.length === 1 && touchStart) {
-      touchStart.lastX = e.touches[0].clientX;
-      touchStart.lastY = e.touches[0].clientY;
-      return;
-    }
-    if (e.touches.length !== 1) { touchStart = null; pinch = null; }
   }, { passive: false });
   stage.addEventListener('touchend', (e) => {
-    if (pinch) {
-      if (e.touches.length < 2) pinch = null;
-      return;
-    }
-    if (!touchStart || e.changedTouches.length !== 1) return;
-    const t = e.changedTouches[0];
-    const dx = (touchStart.lastX !== undefined ? touchStart.lastX : t.clientX) - touchStart.x;
-    const dy = (touchStart.lastY !== undefined ? touchStart.lastY : t.clientY) - touchStart.y;
-    const dt = Date.now() - touchStart.t;
-    touchStart = null;
-    if (dt >= 900) return;
-    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3) { go(dx < 0 ? 1 : -1); return; }
-    if (Math.abs(dy) > 55 && Math.abs(dy) > Math.abs(dx) * 1.25) {
-      // Turn page only at the scroll boundary so zoomed pages can still be scrolled normally.
-      const atTop = stage.scrollTop <= 2;
-      const atBottom = stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 2;
-      if (dy < 0 && atBottom) go(1);
-      else if (dy > 0 && atTop) go(-1);
+    if (pinch && e.touches.length < 2) {
+      pinch = null;
+      pinching = false;
+      scheduleRender(true);
     }
   }, { passive: true });
-  stage.addEventListener('touchcancel', () => { touchStart = null; pinch = null; }, { passive: true });
+  stage.addEventListener('touchcancel', () => {
+    pinch = null; pinching = false;
+    scheduleRender(true);
+  }, { passive: true });
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { if (pdf) render(); }, 120);
+    resizeTimer = setTimeout(() => {
+      if (!pdf) return;
+      const ax = stage.scrollLeft + stage.clientWidth / 2;
+      const ay = stage.scrollTop + stage.clientHeight / 2;
+      layoutPages();
+      stage.scrollLeft = Math.max(0, Math.round(ax - stage.clientWidth / 2));
+      stage.scrollTop = Math.max(0, Math.round(ay - stage.clientHeight / 2));
+      renderRange(true);
+    }, 120);
   });
+  stage.style.touchAction = 'pan-y';
+  updateInfo();
+  status.textContent = loadingText;
 
   try {
     const lib = await ensurePdfEngine();
@@ -33939,7 +34030,21 @@ async function openPdfPreview(blob, meta, alive) {
       : { data: new Uint8Array(bytes) };
     pdf = await lib.getDocument(source).promise;
     if (!alive()) return;
-    await render();
+    const vps = await Promise.all(
+      Array.from({ length: pdf.numPages }, (_, i) => pdf.getPage(i + 1).then(p => p.getViewport({ scale: 1, rotation })))
+    );
+    if (!alive()) return;
+    pageSizes = vps.map(v => ({ width: v.width, height: v.height }));
+    pageNo = 1;
+    slots = pageSizes.map((_, i) => {
+      const slot = h('div', { class: 'pdf-page', 'data-page': String(i + 1) });
+      slot._gen = 0;
+      return slot;
+    });
+    stage.replaceChildren(...slots);
+    layoutPages();
+    updateInfo();
+    renderRange(false);
   } catch (err) {
     if (!alive()) return;
     console.error('PDF preview failed', err);
@@ -35340,8 +35445,11 @@ dialog.preview{max-width:980px}
 .pdf-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:center;padding:8px;background:var(--surface-2);border:1px solid var(--line);border-radius:10px}
 .pdf-bar button{min-width:28px;padding:5px 7px;font-size:12px;line-height:1.2}
 .pdf-bar .pdf-info{font-size:11px;color:var(--muted);min-width:62px;text-align:center;white-space:nowrap}
-.pdf-scroll{max-height:62vh;min-height:220px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;flex-direction:column;align-items:center;gap:12px}
+.pdf-scroll{max-height:62vh;min-height:220px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px 0;display:flex;flex-direction:column;align-items:flex-start;gap:12px;overscroll-behavior:none}
 .pdf-scroll{touch-action:pan-y}
+html,body{overscroll-behavior-x:none}
+.pdf-page{position:relative;flex:0 0 auto;margin-left:auto;margin-right:auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.16);overflow:hidden}
+.pdf-page canvas{display:block;width:100%;height:100%;max-width:none}
 /* PDF renderer fullscreen (driven by host CSS-only fullscreen; no orientation change) */
 #previewDialog.pdf-full{position:fixed!important;inset:0!important;top:0!important;left:0!important;width:100vw!important;height:100dvh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;display:flex!important;flex-direction:column;overflow:hidden}
 #previewDialog.pdf-full::backdrop{background:var(--surface)!important;backdrop-filter:none}
@@ -35350,11 +35458,12 @@ dialog.preview{max-width:980px}
 #previewDialog.pdf-full #previewBody{flex:1;min-height:0;display:flex;flex-direction:column}
 #previewDialog.pdf-full .pdf-viewer{flex:1;min-height:0}
 #previewDialog.pdf-full .pdf-bar{border-radius:0;border-left:0;border-right:0;border-top:0;flex-wrap:nowrap;padding:6px 6px}
-#previewDialog.pdf-full .pdf-scroll{max-height:none!important;height:100%;min-height:0;border:0;border-radius:0;padding:8px}
+#previewDialog.pdf-full .pdf-scroll{max-height:none!important;height:100%;min-height:0;border:0;border-radius:0;padding:8px 0}
 .pdf-exit-full{display:none!important}
 #previewDialog.pdf-full .pdf-exit-full{display:inline-flex!important}
 
-.pdf-scroll canvas{display:block;max-width:100%;height:auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.16)}
+.pdf-scroll>.loading-box{margin:auto}
+.pdf-bar .pdf-zoom{font-size:11px;color:var(--muted);min-width:42px;text-align:center;white-space:nowrap}
 .pdf-status{font-size:11px;color:var(--muted);text-align:center;line-height:1.5}
 .pdf-dir{font-size:11px;color:var(--muted);word-break:break-all}
 
@@ -37428,6 +37537,7 @@ async function openPdfPreview(blob, meta, alive) {
   const pageFmt = '第 {p} / {n} 頁';
 
   const info = h('span', { class: 'pdf-info' }, '…');
+  const zoomInfo = h('span', { class: 'pdf-zoom' }, '100%');
   const stage = h('div', { class: 'pdf-scroll' }, loadingBox(loadingText));
   const status = h('div', { class: 'pdf-status' }, '');
   const dirLine = h('div', { class: 'pdf-dir' }, PDF_DOWNLOAD_DIR);
@@ -37438,7 +37548,8 @@ async function openPdfPreview(blob, meta, alive) {
     btn('›', nextTitle, () => go(1)),
     btn('−', outTitle, () => setZoom(zoom / 1.2)),
     btn('+', inTitle, () => setZoom(zoom * 1.2)),
-    btn('↻', rotTitle, () => { rotation = (rotation + 90) % 360; render(); }),
+    zoomInfo,
+    btn('↻', rotTitle, rotate),
     btn('1:1', fitTitle, () => setZoom(1)),
     btn('✕', exitFullTitle, () => { if (window.parent && window.parent !== window) window.parent.postMessage({ type: 'xbio-full-exit' }, '*'); }, 'btn pdf-exit-full')
   );
@@ -37448,148 +37559,233 @@ async function openPdfPreview(blob, meta, alive) {
 
   let pdf = null;
   let pageNo = 1;
-  let zoom = 1;
+  let zoom = 1;          // 1 = fit width, 5 = 500% of fit width
   let rotation = 0;
-  let renderTask = null;
-  let renderSeq = 0;
-  let zoomFrame = 0;
-  let lastRenderedKey = '';
+  let fitScale = 1;
+  let pageSizes = [];    // { width, height } at scale 1, with rotation applied
+  let slots = [];
+  let pageTops = [];
+  let pinching = false;
+  let scrollFrame = 0;
+  let initialDone = false;
+  const MIN_ZOOM = 0.3, MAX_ZOOM = 5;
+  const PAGE_GAP = 12, STAGE_PAD = 8;
 
   function updateInfo() {
     info.textContent = pdf ? pageFmt.replace('{p}', String(pageNo)).replace('{n}', String(pdf.numPages)) : '…';
+    zoomInfo.textContent = Math.round(zoom * 100) + '%';
     bar.children[0].disabled = !pdf || pageNo <= 1;
     bar.children[2].disabled = !pdf || pageNo >= pdf.numPages;
-    bar.children[3].disabled = !pdf || zoom <= 0.3;
-    bar.children[4].disabled = !pdf || zoom >= 4;
+    bar.children[3].disabled = !pdf || zoom <= MIN_ZOOM + 1e-4;
+    bar.children[4].disabled = !pdf || zoom >= MAX_ZOOM - 1e-4;
   }
-  function scheduleRender() {
-    if (zoomFrame) return;
-    zoomFrame = requestAnimationFrame(() => { zoomFrame = 0; render(); });
+  function layoutPages() {
+    const first = pageSizes[0];
+    if (!first) return;
+    const avail = Math.max(240, (stage.clientWidth || 480) - 2 * STAGE_PAD);
+    fitScale = Math.min(2.2, Math.max(0.35, avail / first.width));
+    const cssScale = fitScale * zoom;
+    let top = STAGE_PAD;
+    pageTops = [];
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const w = Math.max(1, Math.round(pageSizes[i].width * cssScale));
+      const hh = Math.max(1, Math.round(pageSizes[i].height * cssScale));
+      slot.style.width = w + 'px';
+      slot.style.height = hh + 'px';
+      pageTops.push(top);
+      top += hh + PAGE_GAP;
+    }
   }
-  async function render() {
-    if (!pdf || !alive()) return;
-    const seq = ++renderSeq;
-    const key = pageNo + ':' + rotation;
-    const preserve = lastRenderedKey === key;
-    if (renderTask) { try { renderTask.cancel(); } catch (_) {} }
-    updateInfo();
-    status.textContent = loadingText;
-    try {
-      const page = await pdf.getPage(pageNo);
-      if (!alive() || seq !== renderSeq) return;
-      const base = page.getViewport({ scale: 1, rotation });
-      const avail = Math.max(240, (stage.clientWidth || 480) - 28);
-      const fitScale = Math.min(2.2, Math.max(0.35, avail / base.width));
-      const scale = Math.min(6, Math.max(0.25, fitScale * zoom));
-      const viewport = page.getViewport({ scale, rotation });
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  function cancelSlot(i) {
+    const slot = slots[i];
+    if (!slot) return;
+    slot._gen = (slot._gen || 0) + 1;
+    if (slot._task) { try { slot._task.cancel(); } catch (_) {} slot._task = null; }
+  }
+  function renderSlot(i) {
+    const slot = slots[i];
+    if (!slot || !pdf || !alive()) return;
+    const cssScale = fitScale * zoom;
+    if (slot._rendered && Math.abs(slot._renderedScale - cssScale) < 1e-4) return;
+    cancelSlot(i);
+    const gen = slot._gen;
+    const w = Math.max(1, Math.round(pageSizes[i].width * cssScale));
+    const hh = Math.max(1, Math.round(pageSizes[i].height * cssScale));
+    slot.style.width = w + 'px';
+    slot.style.height = hh + 'px';
+    pdf.getPage(i + 1).then((page) => {
+      if (gen !== slot._gen || !alive()) return;
+      const viewport = page.getViewport({ scale: cssScale, rotation });
+      // Cap backing-store size so 500% zoom stays within mobile canvas limits.
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const longest = Math.max(viewport.width, viewport.height);
+      if (longest * dpr > 3072) dpr = Math.max(0.5, 3072 / longest);
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.ceil(viewport.width * dpr));
       canvas.height = Math.max(1, Math.ceil(viewport.height * dpr));
-      canvas.style.width = Math.round(viewport.width) + 'px';
-      canvas.style.height = Math.round(viewport.height) + 'px';
-      const ctx = canvas.getContext('2d');
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
       const task = page.render({
-        canvasContext: ctx,
+        canvasContext: canvas.getContext('2d'),
         viewport,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null
       });
-      renderTask = task;
-      await task.promise;
-      if (!alive() || seq !== renderSeq) return;
-      const old = stage.firstElementChild;
-      let rx = 0.5, ry = 0.5;
-      if (preserve && old && old.offsetWidth && old.offsetHeight) {
-        rx = (stage.scrollLeft + stage.clientWidth / 2) / old.offsetWidth;
-        ry = (stage.scrollTop + stage.clientHeight / 2) / old.offsetHeight;
-      }
-      stage.replaceChildren(canvas);
-      lastRenderedKey = key;
-      if (preserve && old && old.offsetWidth && old.offsetHeight) {
-        stage.scrollLeft = Math.max(0, Math.round(rx * canvas.offsetWidth - stage.clientWidth / 2));
-        stage.scrollTop = Math.max(0, Math.round(ry * canvas.offsetHeight - stage.clientHeight / 2));
-      }
-      status.textContent = '';
-    } catch (err) {
+      slot._task = task;
+      return task.promise.then(() => {
+        if (gen !== slot._gen || !alive()) return;
+        slot.replaceChildren(canvas);
+        slot._rendered = true;
+        slot._renderedScale = cssScale;
+        slot._task = null;
+        if (!initialDone) { initialDone = true; status.textContent = ''; }
+      });
+    }).catch((err) => {
+      slot._task = null;
       if (err && err.name === 'RenderingCancelledException') return;
-      if (!alive() || seq !== renderSeq) return;
+      if (gen !== slot._gen || !alive()) return;
       status.textContent = failTitle + '：' + (err && err.message ? err.message : String(err));
-    } finally {
-      updateInfo();
+    });
+  }
+  function renderRange(force) {
+    if (!pdf || !alive() || pinching) return;
+    const st = stage.scrollTop, vh = stage.clientHeight;
+    const pad = Math.max(400, vh * 0.8);
+    const cssScale = fitScale * zoom;
+    let pending = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const top = pageTops[i], hh = slots[i].offsetHeight;
+      const near = top + hh >= st - pad && top <= st + vh + pad;
+      if (near) {
+        if (force) slots[i]._rendered = false;
+        if (!slots[i]._rendered || Math.abs(slots[i]._renderedScale - cssScale) > 1e-4) {
+          pending++;
+          renderSlot(i);
+        }
+      } else if (slots[i]._task) {
+        cancelSlot(i);
+      }
     }
+    if (!initialDone && pending) status.textContent = loadingText;
   }
+  function scheduleRender(force) {
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; renderRange(force); });
+  }
+  function updateCurrentPage() {
+    if (!pdf || !slots.length) return;
+    const mid = stage.scrollTop + stage.clientHeight * 0.35;
+    let current = 1;
+    for (let i = 0; i < pageTops.length; i++) {
+      if (pageTops[i] <= mid) current = i + 1; else break;
+    }
+    if (current !== pageNo) { pageNo = current; updateInfo(); }
+  }
+  function applyZoom(next, anchorX, anchorY) {
+    const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
+    if (Math.abs(clamped - zoom) < 1e-5) return;
+    const stageRect = stage.getBoundingClientRect();
+    const ax = anchorX !== undefined ? anchorX - stageRect.left : stage.clientWidth / 2;
+    const ay = anchorY !== undefined ? anchorY - stageRect.top : stage.clientHeight / 2;
+    const k = clamped / zoom;
+    const docX = stage.scrollLeft + ax;
+    const docY = stage.scrollTop + ay;
+    zoom = clamped;
+    layoutPages();
+    stage.scrollLeft = Math.max(0, Math.round(docX * k - ax));
+    stage.scrollTop = Math.max(0, Math.round(docY * k - ay));
+    updateInfo();
+    stage.style.touchAction = zoom > 1.05 ? 'pan-x pan-y' : 'pan-y';
+    if (!pinching) scheduleRender(false);
+  }
+  function setZoom(next) { applyZoom(next); }
   function go(delta) {
-    if (!pdf) return;
+    if (!pdf || !slots.length) return;
     const next = Math.min(pdf.numPages, Math.max(1, pageNo + delta));
-    if (next !== pageNo) { pageNo = next; stage.scrollTop = 0; render(); }
+    stage.scrollTo({ top: Math.max(0, pageTops[next - 1] - STAGE_PAD), behavior: 'smooth' });
+    pageNo = next;
+    updateInfo();
   }
-  function setZoom(next) {
-    zoom = Math.min(4, Math.max(0.3, next));
-    render();
+  function rotate() {
+    if (!pdf || !slots.length) return;
+    const anchorY = stage.scrollTop + stage.clientHeight * 0.35;
+    let cur = 0;
+    for (let i = 0; i < pageTops.length; i++) if (pageTops[i] <= anchorY) cur = i; else break;
+    const ratio = slots[cur] && slots[cur].offsetHeight
+      ? (anchorY - pageTops[cur]) / slots[cur].offsetHeight : 0;
+    rotation = (rotation + 90) % 360;
+    Promise.all(pageSizes.map((_, i) => pdf.getPage(i + 1).then(p => p.getViewport({ scale: 1, rotation }))))
+      .then((vps) => {
+        if (!alive()) return;
+        pageSizes = vps.map(v => ({ width: v.width, height: v.height }));
+        layoutPages();
+        for (let i = 0; i < slots.length; i++) slots[i]._rendered = false;
+        stage.scrollTop = Math.max(0, pageTops[cur] + ratio * slots[cur].offsetHeight - stage.clientHeight * 0.35);
+        renderRange(true);
+      }).catch(() => {});
   }
-  updateInfo();
+  stage.addEventListener('scroll', () => {
+    updateCurrentPage();
+    if (!scrollFrame) scheduleRender(false);
+  }, { passive: true });
 
-  // Live pinch-to-zoom, horizontal swipe and vertical swipe page turning.
-  // touch-action: pan-y keeps browser pinch zoom off and allows native vertical scroll.
+  // Continuous pinch zoom (30% - 500%) anchored at the finger midpoint.
+  // Vertical scrolling is native and continuous across all pages;
+  // horizontal swipes never turn pages (left/right drag only pans zoomed content).
   const touchDist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-  let touchStart = null;
   let pinch = null;
   stage.addEventListener('touchstart', (e) => {
     if (e.touches.length === 2) {
-      touchStart = null;
-      pinch = { dist: Math.max(1, touchDist(e.touches[0], e.touches[1])), zoom };
+      pinching = true;
+      pinch = { dist: Math.max(1, touchDist(e.touches[0], e.touches[1])), zoom,
+                midX: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+                midY: (e.touches[0].clientY + e.touches[1].clientY) / 2 };
+      e.preventDefault();
       return;
     }
-    if (e.touches.length === 1) {
-      pinch = null;
-      const t = e.touches[0];
-      touchStart = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastY: t.clientY, t: Date.now() };
-      return;
-    }
-    touchStart = null;
-    pinch = null;
+    if (e.touches.length === 1) pinch = null;
   }, { passive: false });
   stage.addEventListener('touchmove', (e) => {
     if (e.touches.length === 2 && pinch) {
       e.preventDefault();
-      const next = Math.min(4, Math.max(0.3, pinch.zoom * touchDist(e.touches[0], e.touches[1]) / pinch.dist));
-      if (Math.abs(next - zoom) > 0.01) { zoom = next; scheduleRender(); }
-      return;
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      applyZoom(pinch.zoom * touchDist(e.touches[0], e.touches[1]) / pinch.dist, midX, midY);
+      const dmx = midX - pinch.midX, dmy = midY - pinch.midY;
+      if (dmx || dmy) {
+        stage.scrollLeft -= dmx;
+        stage.scrollTop -= dmy;
+        pinch.midX = midX; pinch.midY = midY;
+      }
     }
-    if (e.touches.length === 1 && touchStart) {
-      touchStart.lastX = e.touches[0].clientX;
-      touchStart.lastY = e.touches[0].clientY;
-      return;
-    }
-    if (e.touches.length !== 1) { touchStart = null; pinch = null; }
   }, { passive: false });
   stage.addEventListener('touchend', (e) => {
-    if (pinch) {
-      if (e.touches.length < 2) pinch = null;
-      return;
-    }
-    if (!touchStart || e.changedTouches.length !== 1) return;
-    const t = e.changedTouches[0];
-    const dx = (touchStart.lastX !== undefined ? touchStart.lastX : t.clientX) - touchStart.x;
-    const dy = (touchStart.lastY !== undefined ? touchStart.lastY : t.clientY) - touchStart.y;
-    const dt = Date.now() - touchStart.t;
-    touchStart = null;
-    if (dt >= 900) return;
-    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3) { go(dx < 0 ? 1 : -1); return; }
-    if (Math.abs(dy) > 55 && Math.abs(dy) > Math.abs(dx) * 1.25) {
-      // Turn page only at the scroll boundary so zoomed pages can still be scrolled normally.
-      const atTop = stage.scrollTop <= 2;
-      const atBottom = stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 2;
-      if (dy < 0 && atBottom) go(1);
-      else if (dy > 0 && atTop) go(-1);
+    if (pinch && e.touches.length < 2) {
+      pinch = null;
+      pinching = false;
+      scheduleRender(true);
     }
   }, { passive: true });
-  stage.addEventListener('touchcancel', () => { touchStart = null; pinch = null; }, { passive: true });
+  stage.addEventListener('touchcancel', () => {
+    pinch = null; pinching = false;
+    scheduleRender(true);
+  }, { passive: true });
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { if (pdf) render(); }, 120);
+    resizeTimer = setTimeout(() => {
+      if (!pdf) return;
+      const ax = stage.scrollLeft + stage.clientWidth / 2;
+      const ay = stage.scrollTop + stage.clientHeight / 2;
+      layoutPages();
+      stage.scrollLeft = Math.max(0, Math.round(ax - stage.clientWidth / 2));
+      stage.scrollTop = Math.max(0, Math.round(ay - stage.clientHeight / 2));
+      renderRange(true);
+    }, 120);
   });
+  stage.style.touchAction = 'pan-y';
+  updateInfo();
+  status.textContent = loadingText;
 
   try {
     const lib = await ensurePdfEngine();
@@ -37600,7 +37796,21 @@ async function openPdfPreview(blob, meta, alive) {
       : { data: new Uint8Array(bytes) };
     pdf = await lib.getDocument(source).promise;
     if (!alive()) return;
-    await render();
+    const vps = await Promise.all(
+      Array.from({ length: pdf.numPages }, (_, i) => pdf.getPage(i + 1).then(p => p.getViewport({ scale: 1, rotation })))
+    );
+    if (!alive()) return;
+    pageSizes = vps.map(v => ({ width: v.width, height: v.height }));
+    pageNo = 1;
+    slots = pageSizes.map((_, i) => {
+      const slot = h('div', { class: 'pdf-page', 'data-page': String(i + 1) });
+      slot._gen = 0;
+      return slot;
+    });
+    stage.replaceChildren(...slots);
+    layoutPages();
+    updateInfo();
+    renderRange(false);
   } catch (err) {
     if (!alive()) return;
     console.error('PDF preview failed', err);
@@ -39001,8 +39211,11 @@ dialog.preview{max-width:980px}
 .pdf-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:center;padding:8px;background:var(--surface-2);border:1px solid var(--line);border-radius:10px}
 .pdf-bar button{min-width:28px;padding:5px 7px;font-size:12px;line-height:1.2}
 .pdf-bar .pdf-info{font-size:11px;color:var(--muted);min-width:62px;text-align:center;white-space:nowrap}
-.pdf-scroll{max-height:62vh;min-height:220px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;flex-direction:column;align-items:center;gap:12px}
+.pdf-scroll{max-height:62vh;min-height:220px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px 0;display:flex;flex-direction:column;align-items:flex-start;gap:12px;overscroll-behavior:none}
 .pdf-scroll{touch-action:pan-y}
+html,body{overscroll-behavior-x:none}
+.pdf-page{position:relative;flex:0 0 auto;margin-left:auto;margin-right:auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.16);overflow:hidden}
+.pdf-page canvas{display:block;width:100%;height:100%;max-width:none}
 /* PDF renderer fullscreen (driven by host CSS-only fullscreen; no orientation change) */
 #previewDialog.pdf-full{position:fixed!important;inset:0!important;top:0!important;left:0!important;width:100vw!important;height:100dvh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;display:flex!important;flex-direction:column;overflow:hidden}
 #previewDialog.pdf-full::backdrop{background:var(--surface)!important;backdrop-filter:none}
@@ -39011,11 +39224,12 @@ dialog.preview{max-width:980px}
 #previewDialog.pdf-full #previewBody{flex:1;min-height:0;display:flex;flex-direction:column}
 #previewDialog.pdf-full .pdf-viewer{flex:1;min-height:0}
 #previewDialog.pdf-full .pdf-bar{border-radius:0;border-left:0;border-right:0;border-top:0;flex-wrap:nowrap;padding:6px 6px}
-#previewDialog.pdf-full .pdf-scroll{max-height:none!important;height:100%;min-height:0;border:0;border-radius:0;padding:8px}
+#previewDialog.pdf-full .pdf-scroll{max-height:none!important;height:100%;min-height:0;border:0;border-radius:0;padding:8px 0}
 .pdf-exit-full{display:none!important}
 #previewDialog.pdf-full .pdf-exit-full{display:inline-flex!important}
 
-.pdf-scroll canvas{display:block;max-width:100%;height:auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.16)}
+.pdf-scroll>.loading-box{margin:auto}
+.pdf-bar .pdf-zoom{font-size:11px;color:var(--muted);min-width:42px;text-align:center;white-space:nowrap}
 .pdf-status{font-size:11px;color:var(--muted);text-align:center;line-height:1.5}
 .pdf-dir{font-size:11px;color:var(--muted);word-break:break-all}
 
@@ -41089,6 +41303,7 @@ async function openPdfPreview(blob, meta, alive) {
   const pageFmt = 'Page {p} / {n}';
 
   const info = h('span', { class: 'pdf-info' }, '…');
+  const zoomInfo = h('span', { class: 'pdf-zoom' }, '100%');
   const stage = h('div', { class: 'pdf-scroll' }, loadingBox(loadingText));
   const status = h('div', { class: 'pdf-status' }, '');
   const dirLine = h('div', { class: 'pdf-dir' }, PDF_DOWNLOAD_DIR);
@@ -41099,7 +41314,8 @@ async function openPdfPreview(blob, meta, alive) {
     btn('›', nextTitle, () => go(1)),
     btn('−', outTitle, () => setZoom(zoom / 1.2)),
     btn('+', inTitle, () => setZoom(zoom * 1.2)),
-    btn('↻', rotTitle, () => { rotation = (rotation + 90) % 360; render(); }),
+    zoomInfo,
+    btn('↻', rotTitle, rotate),
     btn('1:1', fitTitle, () => setZoom(1)),
     btn('✕', exitFullTitle, () => { if (window.parent && window.parent !== window) window.parent.postMessage({ type: 'xbio-full-exit' }, '*'); }, 'btn pdf-exit-full')
   );
@@ -41109,148 +41325,233 @@ async function openPdfPreview(blob, meta, alive) {
 
   let pdf = null;
   let pageNo = 1;
-  let zoom = 1;
+  let zoom = 1;          // 1 = fit width, 5 = 500% of fit width
   let rotation = 0;
-  let renderTask = null;
-  let renderSeq = 0;
-  let zoomFrame = 0;
-  let lastRenderedKey = '';
+  let fitScale = 1;
+  let pageSizes = [];    // { width, height } at scale 1, with rotation applied
+  let slots = [];
+  let pageTops = [];
+  let pinching = false;
+  let scrollFrame = 0;
+  let initialDone = false;
+  const MIN_ZOOM = 0.3, MAX_ZOOM = 5;
+  const PAGE_GAP = 12, STAGE_PAD = 8;
 
   function updateInfo() {
     info.textContent = pdf ? pageFmt.replace('{p}', String(pageNo)).replace('{n}', String(pdf.numPages)) : '…';
+    zoomInfo.textContent = Math.round(zoom * 100) + '%';
     bar.children[0].disabled = !pdf || pageNo <= 1;
     bar.children[2].disabled = !pdf || pageNo >= pdf.numPages;
-    bar.children[3].disabled = !pdf || zoom <= 0.3;
-    bar.children[4].disabled = !pdf || zoom >= 4;
+    bar.children[3].disabled = !pdf || zoom <= MIN_ZOOM + 1e-4;
+    bar.children[4].disabled = !pdf || zoom >= MAX_ZOOM - 1e-4;
   }
-  function scheduleRender() {
-    if (zoomFrame) return;
-    zoomFrame = requestAnimationFrame(() => { zoomFrame = 0; render(); });
+  function layoutPages() {
+    const first = pageSizes[0];
+    if (!first) return;
+    const avail = Math.max(240, (stage.clientWidth || 480) - 2 * STAGE_PAD);
+    fitScale = Math.min(2.2, Math.max(0.35, avail / first.width));
+    const cssScale = fitScale * zoom;
+    let top = STAGE_PAD;
+    pageTops = [];
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const w = Math.max(1, Math.round(pageSizes[i].width * cssScale));
+      const hh = Math.max(1, Math.round(pageSizes[i].height * cssScale));
+      slot.style.width = w + 'px';
+      slot.style.height = hh + 'px';
+      pageTops.push(top);
+      top += hh + PAGE_GAP;
+    }
   }
-  async function render() {
-    if (!pdf || !alive()) return;
-    const seq = ++renderSeq;
-    const key = pageNo + ':' + rotation;
-    const preserve = lastRenderedKey === key;
-    if (renderTask) { try { renderTask.cancel(); } catch (_) {} }
-    updateInfo();
-    status.textContent = loadingText;
-    try {
-      const page = await pdf.getPage(pageNo);
-      if (!alive() || seq !== renderSeq) return;
-      const base = page.getViewport({ scale: 1, rotation });
-      const avail = Math.max(240, (stage.clientWidth || 480) - 28);
-      const fitScale = Math.min(2.2, Math.max(0.35, avail / base.width));
-      const scale = Math.min(6, Math.max(0.25, fitScale * zoom));
-      const viewport = page.getViewport({ scale, rotation });
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  function cancelSlot(i) {
+    const slot = slots[i];
+    if (!slot) return;
+    slot._gen = (slot._gen || 0) + 1;
+    if (slot._task) { try { slot._task.cancel(); } catch (_) {} slot._task = null; }
+  }
+  function renderSlot(i) {
+    const slot = slots[i];
+    if (!slot || !pdf || !alive()) return;
+    const cssScale = fitScale * zoom;
+    if (slot._rendered && Math.abs(slot._renderedScale - cssScale) < 1e-4) return;
+    cancelSlot(i);
+    const gen = slot._gen;
+    const w = Math.max(1, Math.round(pageSizes[i].width * cssScale));
+    const hh = Math.max(1, Math.round(pageSizes[i].height * cssScale));
+    slot.style.width = w + 'px';
+    slot.style.height = hh + 'px';
+    pdf.getPage(i + 1).then((page) => {
+      if (gen !== slot._gen || !alive()) return;
+      const viewport = page.getViewport({ scale: cssScale, rotation });
+      // Cap backing-store size so 500% zoom stays within mobile canvas limits.
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const longest = Math.max(viewport.width, viewport.height);
+      if (longest * dpr > 3072) dpr = Math.max(0.5, 3072 / longest);
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.ceil(viewport.width * dpr));
       canvas.height = Math.max(1, Math.ceil(viewport.height * dpr));
-      canvas.style.width = Math.round(viewport.width) + 'px';
-      canvas.style.height = Math.round(viewport.height) + 'px';
-      const ctx = canvas.getContext('2d');
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
       const task = page.render({
-        canvasContext: ctx,
+        canvasContext: canvas.getContext('2d'),
         viewport,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null
       });
-      renderTask = task;
-      await task.promise;
-      if (!alive() || seq !== renderSeq) return;
-      const old = stage.firstElementChild;
-      let rx = 0.5, ry = 0.5;
-      if (preserve && old && old.offsetWidth && old.offsetHeight) {
-        rx = (stage.scrollLeft + stage.clientWidth / 2) / old.offsetWidth;
-        ry = (stage.scrollTop + stage.clientHeight / 2) / old.offsetHeight;
-      }
-      stage.replaceChildren(canvas);
-      lastRenderedKey = key;
-      if (preserve && old && old.offsetWidth && old.offsetHeight) {
-        stage.scrollLeft = Math.max(0, Math.round(rx * canvas.offsetWidth - stage.clientWidth / 2));
-        stage.scrollTop = Math.max(0, Math.round(ry * canvas.offsetHeight - stage.clientHeight / 2));
-      }
-      status.textContent = '';
-    } catch (err) {
+      slot._task = task;
+      return task.promise.then(() => {
+        if (gen !== slot._gen || !alive()) return;
+        slot.replaceChildren(canvas);
+        slot._rendered = true;
+        slot._renderedScale = cssScale;
+        slot._task = null;
+        if (!initialDone) { initialDone = true; status.textContent = ''; }
+      });
+    }).catch((err) => {
+      slot._task = null;
       if (err && err.name === 'RenderingCancelledException') return;
-      if (!alive() || seq !== renderSeq) return;
+      if (gen !== slot._gen || !alive()) return;
       status.textContent = failTitle + '：' + (err && err.message ? err.message : String(err));
-    } finally {
-      updateInfo();
+    });
+  }
+  function renderRange(force) {
+    if (!pdf || !alive() || pinching) return;
+    const st = stage.scrollTop, vh = stage.clientHeight;
+    const pad = Math.max(400, vh * 0.8);
+    const cssScale = fitScale * zoom;
+    let pending = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const top = pageTops[i], hh = slots[i].offsetHeight;
+      const near = top + hh >= st - pad && top <= st + vh + pad;
+      if (near) {
+        if (force) slots[i]._rendered = false;
+        if (!slots[i]._rendered || Math.abs(slots[i]._renderedScale - cssScale) > 1e-4) {
+          pending++;
+          renderSlot(i);
+        }
+      } else if (slots[i]._task) {
+        cancelSlot(i);
+      }
     }
+    if (!initialDone && pending) status.textContent = loadingText;
   }
+  function scheduleRender(force) {
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; renderRange(force); });
+  }
+  function updateCurrentPage() {
+    if (!pdf || !slots.length) return;
+    const mid = stage.scrollTop + stage.clientHeight * 0.35;
+    let current = 1;
+    for (let i = 0; i < pageTops.length; i++) {
+      if (pageTops[i] <= mid) current = i + 1; else break;
+    }
+    if (current !== pageNo) { pageNo = current; updateInfo(); }
+  }
+  function applyZoom(next, anchorX, anchorY) {
+    const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
+    if (Math.abs(clamped - zoom) < 1e-5) return;
+    const stageRect = stage.getBoundingClientRect();
+    const ax = anchorX !== undefined ? anchorX - stageRect.left : stage.clientWidth / 2;
+    const ay = anchorY !== undefined ? anchorY - stageRect.top : stage.clientHeight / 2;
+    const k = clamped / zoom;
+    const docX = stage.scrollLeft + ax;
+    const docY = stage.scrollTop + ay;
+    zoom = clamped;
+    layoutPages();
+    stage.scrollLeft = Math.max(0, Math.round(docX * k - ax));
+    stage.scrollTop = Math.max(0, Math.round(docY * k - ay));
+    updateInfo();
+    stage.style.touchAction = zoom > 1.05 ? 'pan-x pan-y' : 'pan-y';
+    if (!pinching) scheduleRender(false);
+  }
+  function setZoom(next) { applyZoom(next); }
   function go(delta) {
-    if (!pdf) return;
+    if (!pdf || !slots.length) return;
     const next = Math.min(pdf.numPages, Math.max(1, pageNo + delta));
-    if (next !== pageNo) { pageNo = next; stage.scrollTop = 0; render(); }
+    stage.scrollTo({ top: Math.max(0, pageTops[next - 1] - STAGE_PAD), behavior: 'smooth' });
+    pageNo = next;
+    updateInfo();
   }
-  function setZoom(next) {
-    zoom = Math.min(4, Math.max(0.3, next));
-    render();
+  function rotate() {
+    if (!pdf || !slots.length) return;
+    const anchorY = stage.scrollTop + stage.clientHeight * 0.35;
+    let cur = 0;
+    for (let i = 0; i < pageTops.length; i++) if (pageTops[i] <= anchorY) cur = i; else break;
+    const ratio = slots[cur] && slots[cur].offsetHeight
+      ? (anchorY - pageTops[cur]) / slots[cur].offsetHeight : 0;
+    rotation = (rotation + 90) % 360;
+    Promise.all(pageSizes.map((_, i) => pdf.getPage(i + 1).then(p => p.getViewport({ scale: 1, rotation }))))
+      .then((vps) => {
+        if (!alive()) return;
+        pageSizes = vps.map(v => ({ width: v.width, height: v.height }));
+        layoutPages();
+        for (let i = 0; i < slots.length; i++) slots[i]._rendered = false;
+        stage.scrollTop = Math.max(0, pageTops[cur] + ratio * slots[cur].offsetHeight - stage.clientHeight * 0.35);
+        renderRange(true);
+      }).catch(() => {});
   }
-  updateInfo();
+  stage.addEventListener('scroll', () => {
+    updateCurrentPage();
+    if (!scrollFrame) scheduleRender(false);
+  }, { passive: true });
 
-  // Live pinch-to-zoom, horizontal swipe and vertical swipe page turning.
-  // touch-action: pan-y keeps browser pinch zoom off and allows native vertical scroll.
+  // Continuous pinch zoom (30% - 500%) anchored at the finger midpoint.
+  // Vertical scrolling is native and continuous across all pages;
+  // horizontal swipes never turn pages (left/right drag only pans zoomed content).
   const touchDist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-  let touchStart = null;
   let pinch = null;
   stage.addEventListener('touchstart', (e) => {
     if (e.touches.length === 2) {
-      touchStart = null;
-      pinch = { dist: Math.max(1, touchDist(e.touches[0], e.touches[1])), zoom };
+      pinching = true;
+      pinch = { dist: Math.max(1, touchDist(e.touches[0], e.touches[1])), zoom,
+                midX: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+                midY: (e.touches[0].clientY + e.touches[1].clientY) / 2 };
+      e.preventDefault();
       return;
     }
-    if (e.touches.length === 1) {
-      pinch = null;
-      const t = e.touches[0];
-      touchStart = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastY: t.clientY, t: Date.now() };
-      return;
-    }
-    touchStart = null;
-    pinch = null;
+    if (e.touches.length === 1) pinch = null;
   }, { passive: false });
   stage.addEventListener('touchmove', (e) => {
     if (e.touches.length === 2 && pinch) {
       e.preventDefault();
-      const next = Math.min(4, Math.max(0.3, pinch.zoom * touchDist(e.touches[0], e.touches[1]) / pinch.dist));
-      if (Math.abs(next - zoom) > 0.01) { zoom = next; scheduleRender(); }
-      return;
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      applyZoom(pinch.zoom * touchDist(e.touches[0], e.touches[1]) / pinch.dist, midX, midY);
+      const dmx = midX - pinch.midX, dmy = midY - pinch.midY;
+      if (dmx || dmy) {
+        stage.scrollLeft -= dmx;
+        stage.scrollTop -= dmy;
+        pinch.midX = midX; pinch.midY = midY;
+      }
     }
-    if (e.touches.length === 1 && touchStart) {
-      touchStart.lastX = e.touches[0].clientX;
-      touchStart.lastY = e.touches[0].clientY;
-      return;
-    }
-    if (e.touches.length !== 1) { touchStart = null; pinch = null; }
   }, { passive: false });
   stage.addEventListener('touchend', (e) => {
-    if (pinch) {
-      if (e.touches.length < 2) pinch = null;
-      return;
-    }
-    if (!touchStart || e.changedTouches.length !== 1) return;
-    const t = e.changedTouches[0];
-    const dx = (touchStart.lastX !== undefined ? touchStart.lastX : t.clientX) - touchStart.x;
-    const dy = (touchStart.lastY !== undefined ? touchStart.lastY : t.clientY) - touchStart.y;
-    const dt = Date.now() - touchStart.t;
-    touchStart = null;
-    if (dt >= 900) return;
-    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3) { go(dx < 0 ? 1 : -1); return; }
-    if (Math.abs(dy) > 55 && Math.abs(dy) > Math.abs(dx) * 1.25) {
-      // Turn page only at the scroll boundary so zoomed pages can still be scrolled normally.
-      const atTop = stage.scrollTop <= 2;
-      const atBottom = stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 2;
-      if (dy < 0 && atBottom) go(1);
-      else if (dy > 0 && atTop) go(-1);
+    if (pinch && e.touches.length < 2) {
+      pinch = null;
+      pinching = false;
+      scheduleRender(true);
     }
   }, { passive: true });
-  stage.addEventListener('touchcancel', () => { touchStart = null; pinch = null; }, { passive: true });
+  stage.addEventListener('touchcancel', () => {
+    pinch = null; pinching = false;
+    scheduleRender(true);
+  }, { passive: true });
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { if (pdf) render(); }, 120);
+    resizeTimer = setTimeout(() => {
+      if (!pdf) return;
+      const ax = stage.scrollLeft + stage.clientWidth / 2;
+      const ay = stage.scrollTop + stage.clientHeight / 2;
+      layoutPages();
+      stage.scrollLeft = Math.max(0, Math.round(ax - stage.clientWidth / 2));
+      stage.scrollTop = Math.max(0, Math.round(ay - stage.clientHeight / 2));
+      renderRange(true);
+    }, 120);
   });
+  stage.style.touchAction = 'pan-y';
+  updateInfo();
+  status.textContent = loadingText;
 
   try {
     const lib = await ensurePdfEngine();
@@ -41261,7 +41562,21 @@ async function openPdfPreview(blob, meta, alive) {
       : { data: new Uint8Array(bytes) };
     pdf = await lib.getDocument(source).promise;
     if (!alive()) return;
-    await render();
+    const vps = await Promise.all(
+      Array.from({ length: pdf.numPages }, (_, i) => pdf.getPage(i + 1).then(p => p.getViewport({ scale: 1, rotation })))
+    );
+    if (!alive()) return;
+    pageSizes = vps.map(v => ({ width: v.width, height: v.height }));
+    pageNo = 1;
+    slots = pageSizes.map((_, i) => {
+      const slot = h('div', { class: 'pdf-page', 'data-page': String(i + 1) });
+      slot._gen = 0;
+      return slot;
+    });
+    stage.replaceChildren(...slots);
+    layoutPages();
+    updateInfo();
+    renderRange(false);
   } catch (err) {
     if (!alive()) return;
     console.error('PDF preview failed', err);
@@ -42662,8 +42977,11 @@ dialog.preview{max-width:980px}
 .pdf-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:center;padding:8px;background:var(--surface-2);border:1px solid var(--line);border-radius:10px}
 .pdf-bar button{min-width:28px;padding:5px 7px;font-size:12px;line-height:1.2}
 .pdf-bar .pdf-info{font-size:11px;color:var(--muted);min-width:62px;text-align:center;white-space:nowrap}
-.pdf-scroll{max-height:62vh;min-height:220px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;flex-direction:column;align-items:center;gap:12px}
+.pdf-scroll{max-height:62vh;min-height:220px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px 0;display:flex;flex-direction:column;align-items:flex-start;gap:12px;overscroll-behavior:none}
 .pdf-scroll{touch-action:pan-y}
+html,body{overscroll-behavior-x:none}
+.pdf-page{position:relative;flex:0 0 auto;margin-left:auto;margin-right:auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.16);overflow:hidden}
+.pdf-page canvas{display:block;width:100%;height:100%;max-width:none}
 /* PDF renderer fullscreen (driven by host CSS-only fullscreen; no orientation change) */
 #previewDialog.pdf-full{position:fixed!important;inset:0!important;top:0!important;left:0!important;width:100vw!important;height:100dvh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;display:flex!important;flex-direction:column;overflow:hidden}
 #previewDialog.pdf-full::backdrop{background:var(--surface)!important;backdrop-filter:none}
@@ -42672,11 +42990,12 @@ dialog.preview{max-width:980px}
 #previewDialog.pdf-full #previewBody{flex:1;min-height:0;display:flex;flex-direction:column}
 #previewDialog.pdf-full .pdf-viewer{flex:1;min-height:0}
 #previewDialog.pdf-full .pdf-bar{border-radius:0;border-left:0;border-right:0;border-top:0;flex-wrap:nowrap;padding:6px 6px}
-#previewDialog.pdf-full .pdf-scroll{max-height:none!important;height:100%;min-height:0;border:0;border-radius:0;padding:8px}
+#previewDialog.pdf-full .pdf-scroll{max-height:none!important;height:100%;min-height:0;border:0;border-radius:0;padding:8px 0}
 .pdf-exit-full{display:none!important}
 #previewDialog.pdf-full .pdf-exit-full{display:inline-flex!important}
 
-.pdf-scroll canvas{display:block;max-width:100%;height:auto;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.16)}
+.pdf-scroll>.loading-box{margin:auto}
+.pdf-bar .pdf-zoom{font-size:11px;color:var(--muted);min-width:42px;text-align:center;white-space:nowrap}
 .pdf-status{font-size:11px;color:var(--muted);text-align:center;line-height:1.5}
 .pdf-dir{font-size:11px;color:var(--muted);word-break:break-all}
 
@@ -44750,6 +45069,7 @@ async function openPdfPreview(blob, meta, alive) {
   const pageFmt = '{p} / {n} ページ';
 
   const info = h('span', { class: 'pdf-info' }, '…');
+  const zoomInfo = h('span', { class: 'pdf-zoom' }, '100%');
   const stage = h('div', { class: 'pdf-scroll' }, loadingBox(loadingText));
   const status = h('div', { class: 'pdf-status' }, '');
   const dirLine = h('div', { class: 'pdf-dir' }, PDF_DOWNLOAD_DIR);
@@ -44760,7 +45080,8 @@ async function openPdfPreview(blob, meta, alive) {
     btn('›', nextTitle, () => go(1)),
     btn('−', outTitle, () => setZoom(zoom / 1.2)),
     btn('+', inTitle, () => setZoom(zoom * 1.2)),
-    btn('↻', rotTitle, () => { rotation = (rotation + 90) % 360; render(); }),
+    zoomInfo,
+    btn('↻', rotTitle, rotate),
     btn('1:1', fitTitle, () => setZoom(1)),
     btn('✕', exitFullTitle, () => { if (window.parent && window.parent !== window) window.parent.postMessage({ type: 'xbio-full-exit' }, '*'); }, 'btn pdf-exit-full')
   );
@@ -44770,148 +45091,233 @@ async function openPdfPreview(blob, meta, alive) {
 
   let pdf = null;
   let pageNo = 1;
-  let zoom = 1;
+  let zoom = 1;          // 1 = fit width, 5 = 500% of fit width
   let rotation = 0;
-  let renderTask = null;
-  let renderSeq = 0;
-  let zoomFrame = 0;
-  let lastRenderedKey = '';
+  let fitScale = 1;
+  let pageSizes = [];    // { width, height } at scale 1, with rotation applied
+  let slots = [];
+  let pageTops = [];
+  let pinching = false;
+  let scrollFrame = 0;
+  let initialDone = false;
+  const MIN_ZOOM = 0.3, MAX_ZOOM = 5;
+  const PAGE_GAP = 12, STAGE_PAD = 8;
 
   function updateInfo() {
     info.textContent = pdf ? pageFmt.replace('{p}', String(pageNo)).replace('{n}', String(pdf.numPages)) : '…';
+    zoomInfo.textContent = Math.round(zoom * 100) + '%';
     bar.children[0].disabled = !pdf || pageNo <= 1;
     bar.children[2].disabled = !pdf || pageNo >= pdf.numPages;
-    bar.children[3].disabled = !pdf || zoom <= 0.3;
-    bar.children[4].disabled = !pdf || zoom >= 4;
+    bar.children[3].disabled = !pdf || zoom <= MIN_ZOOM + 1e-4;
+    bar.children[4].disabled = !pdf || zoom >= MAX_ZOOM - 1e-4;
   }
-  function scheduleRender() {
-    if (zoomFrame) return;
-    zoomFrame = requestAnimationFrame(() => { zoomFrame = 0; render(); });
+  function layoutPages() {
+    const first = pageSizes[0];
+    if (!first) return;
+    const avail = Math.max(240, (stage.clientWidth || 480) - 2 * STAGE_PAD);
+    fitScale = Math.min(2.2, Math.max(0.35, avail / first.width));
+    const cssScale = fitScale * zoom;
+    let top = STAGE_PAD;
+    pageTops = [];
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const w = Math.max(1, Math.round(pageSizes[i].width * cssScale));
+      const hh = Math.max(1, Math.round(pageSizes[i].height * cssScale));
+      slot.style.width = w + 'px';
+      slot.style.height = hh + 'px';
+      pageTops.push(top);
+      top += hh + PAGE_GAP;
+    }
   }
-  async function render() {
-    if (!pdf || !alive()) return;
-    const seq = ++renderSeq;
-    const key = pageNo + ':' + rotation;
-    const preserve = lastRenderedKey === key;
-    if (renderTask) { try { renderTask.cancel(); } catch (_) {} }
-    updateInfo();
-    status.textContent = loadingText;
-    try {
-      const page = await pdf.getPage(pageNo);
-      if (!alive() || seq !== renderSeq) return;
-      const base = page.getViewport({ scale: 1, rotation });
-      const avail = Math.max(240, (stage.clientWidth || 480) - 28);
-      const fitScale = Math.min(2.2, Math.max(0.35, avail / base.width));
-      const scale = Math.min(6, Math.max(0.25, fitScale * zoom));
-      const viewport = page.getViewport({ scale, rotation });
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  function cancelSlot(i) {
+    const slot = slots[i];
+    if (!slot) return;
+    slot._gen = (slot._gen || 0) + 1;
+    if (slot._task) { try { slot._task.cancel(); } catch (_) {} slot._task = null; }
+  }
+  function renderSlot(i) {
+    const slot = slots[i];
+    if (!slot || !pdf || !alive()) return;
+    const cssScale = fitScale * zoom;
+    if (slot._rendered && Math.abs(slot._renderedScale - cssScale) < 1e-4) return;
+    cancelSlot(i);
+    const gen = slot._gen;
+    const w = Math.max(1, Math.round(pageSizes[i].width * cssScale));
+    const hh = Math.max(1, Math.round(pageSizes[i].height * cssScale));
+    slot.style.width = w + 'px';
+    slot.style.height = hh + 'px';
+    pdf.getPage(i + 1).then((page) => {
+      if (gen !== slot._gen || !alive()) return;
+      const viewport = page.getViewport({ scale: cssScale, rotation });
+      // Cap backing-store size so 500% zoom stays within mobile canvas limits.
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const longest = Math.max(viewport.width, viewport.height);
+      if (longest * dpr > 3072) dpr = Math.max(0.5, 3072 / longest);
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.ceil(viewport.width * dpr));
       canvas.height = Math.max(1, Math.ceil(viewport.height * dpr));
-      canvas.style.width = Math.round(viewport.width) + 'px';
-      canvas.style.height = Math.round(viewport.height) + 'px';
-      const ctx = canvas.getContext('2d');
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
       const task = page.render({
-        canvasContext: ctx,
+        canvasContext: canvas.getContext('2d'),
         viewport,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null
       });
-      renderTask = task;
-      await task.promise;
-      if (!alive() || seq !== renderSeq) return;
-      const old = stage.firstElementChild;
-      let rx = 0.5, ry = 0.5;
-      if (preserve && old && old.offsetWidth && old.offsetHeight) {
-        rx = (stage.scrollLeft + stage.clientWidth / 2) / old.offsetWidth;
-        ry = (stage.scrollTop + stage.clientHeight / 2) / old.offsetHeight;
-      }
-      stage.replaceChildren(canvas);
-      lastRenderedKey = key;
-      if (preserve && old && old.offsetWidth && old.offsetHeight) {
-        stage.scrollLeft = Math.max(0, Math.round(rx * canvas.offsetWidth - stage.clientWidth / 2));
-        stage.scrollTop = Math.max(0, Math.round(ry * canvas.offsetHeight - stage.clientHeight / 2));
-      }
-      status.textContent = '';
-    } catch (err) {
+      slot._task = task;
+      return task.promise.then(() => {
+        if (gen !== slot._gen || !alive()) return;
+        slot.replaceChildren(canvas);
+        slot._rendered = true;
+        slot._renderedScale = cssScale;
+        slot._task = null;
+        if (!initialDone) { initialDone = true; status.textContent = ''; }
+      });
+    }).catch((err) => {
+      slot._task = null;
       if (err && err.name === 'RenderingCancelledException') return;
-      if (!alive() || seq !== renderSeq) return;
+      if (gen !== slot._gen || !alive()) return;
       status.textContent = failTitle + '：' + (err && err.message ? err.message : String(err));
-    } finally {
-      updateInfo();
+    });
+  }
+  function renderRange(force) {
+    if (!pdf || !alive() || pinching) return;
+    const st = stage.scrollTop, vh = stage.clientHeight;
+    const pad = Math.max(400, vh * 0.8);
+    const cssScale = fitScale * zoom;
+    let pending = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const top = pageTops[i], hh = slots[i].offsetHeight;
+      const near = top + hh >= st - pad && top <= st + vh + pad;
+      if (near) {
+        if (force) slots[i]._rendered = false;
+        if (!slots[i]._rendered || Math.abs(slots[i]._renderedScale - cssScale) > 1e-4) {
+          pending++;
+          renderSlot(i);
+        }
+      } else if (slots[i]._task) {
+        cancelSlot(i);
+      }
     }
+    if (!initialDone && pending) status.textContent = loadingText;
   }
+  function scheduleRender(force) {
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; renderRange(force); });
+  }
+  function updateCurrentPage() {
+    if (!pdf || !slots.length) return;
+    const mid = stage.scrollTop + stage.clientHeight * 0.35;
+    let current = 1;
+    for (let i = 0; i < pageTops.length; i++) {
+      if (pageTops[i] <= mid) current = i + 1; else break;
+    }
+    if (current !== pageNo) { pageNo = current; updateInfo(); }
+  }
+  function applyZoom(next, anchorX, anchorY) {
+    const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
+    if (Math.abs(clamped - zoom) < 1e-5) return;
+    const stageRect = stage.getBoundingClientRect();
+    const ax = anchorX !== undefined ? anchorX - stageRect.left : stage.clientWidth / 2;
+    const ay = anchorY !== undefined ? anchorY - stageRect.top : stage.clientHeight / 2;
+    const k = clamped / zoom;
+    const docX = stage.scrollLeft + ax;
+    const docY = stage.scrollTop + ay;
+    zoom = clamped;
+    layoutPages();
+    stage.scrollLeft = Math.max(0, Math.round(docX * k - ax));
+    stage.scrollTop = Math.max(0, Math.round(docY * k - ay));
+    updateInfo();
+    stage.style.touchAction = zoom > 1.05 ? 'pan-x pan-y' : 'pan-y';
+    if (!pinching) scheduleRender(false);
+  }
+  function setZoom(next) { applyZoom(next); }
   function go(delta) {
-    if (!pdf) return;
+    if (!pdf || !slots.length) return;
     const next = Math.min(pdf.numPages, Math.max(1, pageNo + delta));
-    if (next !== pageNo) { pageNo = next; stage.scrollTop = 0; render(); }
+    stage.scrollTo({ top: Math.max(0, pageTops[next - 1] - STAGE_PAD), behavior: 'smooth' });
+    pageNo = next;
+    updateInfo();
   }
-  function setZoom(next) {
-    zoom = Math.min(4, Math.max(0.3, next));
-    render();
+  function rotate() {
+    if (!pdf || !slots.length) return;
+    const anchorY = stage.scrollTop + stage.clientHeight * 0.35;
+    let cur = 0;
+    for (let i = 0; i < pageTops.length; i++) if (pageTops[i] <= anchorY) cur = i; else break;
+    const ratio = slots[cur] && slots[cur].offsetHeight
+      ? (anchorY - pageTops[cur]) / slots[cur].offsetHeight : 0;
+    rotation = (rotation + 90) % 360;
+    Promise.all(pageSizes.map((_, i) => pdf.getPage(i + 1).then(p => p.getViewport({ scale: 1, rotation }))))
+      .then((vps) => {
+        if (!alive()) return;
+        pageSizes = vps.map(v => ({ width: v.width, height: v.height }));
+        layoutPages();
+        for (let i = 0; i < slots.length; i++) slots[i]._rendered = false;
+        stage.scrollTop = Math.max(0, pageTops[cur] + ratio * slots[cur].offsetHeight - stage.clientHeight * 0.35);
+        renderRange(true);
+      }).catch(() => {});
   }
-  updateInfo();
+  stage.addEventListener('scroll', () => {
+    updateCurrentPage();
+    if (!scrollFrame) scheduleRender(false);
+  }, { passive: true });
 
-  // Live pinch-to-zoom, horizontal swipe and vertical swipe page turning.
-  // touch-action: pan-y keeps browser pinch zoom off and allows native vertical scroll.
+  // Continuous pinch zoom (30% - 500%) anchored at the finger midpoint.
+  // Vertical scrolling is native and continuous across all pages;
+  // horizontal swipes never turn pages (left/right drag only pans zoomed content).
   const touchDist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-  let touchStart = null;
   let pinch = null;
   stage.addEventListener('touchstart', (e) => {
     if (e.touches.length === 2) {
-      touchStart = null;
-      pinch = { dist: Math.max(1, touchDist(e.touches[0], e.touches[1])), zoom };
+      pinching = true;
+      pinch = { dist: Math.max(1, touchDist(e.touches[0], e.touches[1])), zoom,
+                midX: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+                midY: (e.touches[0].clientY + e.touches[1].clientY) / 2 };
+      e.preventDefault();
       return;
     }
-    if (e.touches.length === 1) {
-      pinch = null;
-      const t = e.touches[0];
-      touchStart = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastY: t.clientY, t: Date.now() };
-      return;
-    }
-    touchStart = null;
-    pinch = null;
+    if (e.touches.length === 1) pinch = null;
   }, { passive: false });
   stage.addEventListener('touchmove', (e) => {
     if (e.touches.length === 2 && pinch) {
       e.preventDefault();
-      const next = Math.min(4, Math.max(0.3, pinch.zoom * touchDist(e.touches[0], e.touches[1]) / pinch.dist));
-      if (Math.abs(next - zoom) > 0.01) { zoom = next; scheduleRender(); }
-      return;
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      applyZoom(pinch.zoom * touchDist(e.touches[0], e.touches[1]) / pinch.dist, midX, midY);
+      const dmx = midX - pinch.midX, dmy = midY - pinch.midY;
+      if (dmx || dmy) {
+        stage.scrollLeft -= dmx;
+        stage.scrollTop -= dmy;
+        pinch.midX = midX; pinch.midY = midY;
+      }
     }
-    if (e.touches.length === 1 && touchStart) {
-      touchStart.lastX = e.touches[0].clientX;
-      touchStart.lastY = e.touches[0].clientY;
-      return;
-    }
-    if (e.touches.length !== 1) { touchStart = null; pinch = null; }
   }, { passive: false });
   stage.addEventListener('touchend', (e) => {
-    if (pinch) {
-      if (e.touches.length < 2) pinch = null;
-      return;
-    }
-    if (!touchStart || e.changedTouches.length !== 1) return;
-    const t = e.changedTouches[0];
-    const dx = (touchStart.lastX !== undefined ? touchStart.lastX : t.clientX) - touchStart.x;
-    const dy = (touchStart.lastY !== undefined ? touchStart.lastY : t.clientY) - touchStart.y;
-    const dt = Date.now() - touchStart.t;
-    touchStart = null;
-    if (dt >= 900) return;
-    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3) { go(dx < 0 ? 1 : -1); return; }
-    if (Math.abs(dy) > 55 && Math.abs(dy) > Math.abs(dx) * 1.25) {
-      // Turn page only at the scroll boundary so zoomed pages can still be scrolled normally.
-      const atTop = stage.scrollTop <= 2;
-      const atBottom = stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 2;
-      if (dy < 0 && atBottom) go(1);
-      else if (dy > 0 && atTop) go(-1);
+    if (pinch && e.touches.length < 2) {
+      pinch = null;
+      pinching = false;
+      scheduleRender(true);
     }
   }, { passive: true });
-  stage.addEventListener('touchcancel', () => { touchStart = null; pinch = null; }, { passive: true });
+  stage.addEventListener('touchcancel', () => {
+    pinch = null; pinching = false;
+    scheduleRender(true);
+  }, { passive: true });
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { if (pdf) render(); }, 120);
+    resizeTimer = setTimeout(() => {
+      if (!pdf) return;
+      const ax = stage.scrollLeft + stage.clientWidth / 2;
+      const ay = stage.scrollTop + stage.clientHeight / 2;
+      layoutPages();
+      stage.scrollLeft = Math.max(0, Math.round(ax - stage.clientWidth / 2));
+      stage.scrollTop = Math.max(0, Math.round(ay - stage.clientHeight / 2));
+      renderRange(true);
+    }, 120);
   });
+  stage.style.touchAction = 'pan-y';
+  updateInfo();
+  status.textContent = loadingText;
 
   try {
     const lib = await ensurePdfEngine();
@@ -44922,7 +45328,21 @@ async function openPdfPreview(blob, meta, alive) {
       : { data: new Uint8Array(bytes) };
     pdf = await lib.getDocument(source).promise;
     if (!alive()) return;
-    await render();
+    const vps = await Promise.all(
+      Array.from({ length: pdf.numPages }, (_, i) => pdf.getPage(i + 1).then(p => p.getViewport({ scale: 1, rotation })))
+    );
+    if (!alive()) return;
+    pageSizes = vps.map(v => ({ width: v.width, height: v.height }));
+    pageNo = 1;
+    slots = pageSizes.map((_, i) => {
+      const slot = h('div', { class: 'pdf-page', 'data-page': String(i + 1) });
+      slot._gen = 0;
+      return slot;
+    });
+    stage.replaceChildren(...slots);
+    layoutPages();
+    updateInfo();
+    renderRange(false);
   } catch (err) {
     if (!alive()) return;
     console.error('PDF preview failed', err);
