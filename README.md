@@ -124,8 +124,7 @@ On Android 10 and later, exports go to `Download/XBio` through MediaStore withou
 
 The Android wrapper's source is published as Release assets (the repository itself only holds the web app):
 
-- `XBioToolbox-v3.25-java-source.zip` — `AndroidManifest.xml`, `MainActivity.java`, `build_apk.py`, `res/values/*.xml` and the launcher icons
-- `MainActivity.java` and `build_apk.py` — the same two files as standalone downloads
+- `XBioToolbox-v3.25-java-source.zip` — `AndroidManifest.xml`, `MainActivity.java`, `build_apk.py`, `res/values/*.xml`, the launcher icons and a copy of `LICENSE`
 
 To build, you need:
 
